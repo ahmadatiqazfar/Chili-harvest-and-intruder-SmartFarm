@@ -95,4 +95,376 @@ def validate_config():
     if "ripe" not in [c[0] for c in CLASSES]:
         errors.append("CLASSES mesti ada kelas 'ripe'")
     if ROTATE not in (None, "cw", "ccw", "180"):          # [BARU]
-        errors.append("ROTATE mesti None,
+        errors.append("ROTATE mesti None, 'cw', 'ccw' atau '180'")
+    if errors:
+        print("RALAT TETAPAN:")
+        for e in errors:
+            print(" -", e)
+        sys.exit(1)
+
+
+validate_config()
+os.makedirs(LOG_DIR, exist_ok=True)
+os.makedirs(EVIDENCE_DIR, exist_ok=True)
+
+telegram_enabled = not (TOKEN.startswith("ISI") or CHAT_ID.startswith("ISI"))
+if not telegram_enabled:
+    print("AMARAN: Token/Chat ID Telegram belum diisi. Telegram dimatikan.")
+
+
+# =====================================================================
+# UTILITI
+# =====================================================================
+def now_iso():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def now_text():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+csv_lock = threading.Lock()
+
+
+def append_csv(path, header, row):
+    with csv_lock:
+        new = not os.path.exists(path)
+        with open(path, "a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(header)
+            w.writerow(row)
+
+
+# =====================================================================
+# [BARU] CAMERA: buka, putaran, sambung semula
+# =====================================================================
+def open_camera():
+    if isinstance(CAMERA_SOURCE, int):
+        c = cv2.VideoCapture(CAMERA_SOURCE, cv2.CAP_DSHOW)
+    else:
+        c = cv2.VideoCapture(CAMERA_SOURCE)
+    c.set(cv2.CAP_PROP_BUFFERSIZE, 1)      # kurangkan kelewatan
+    return c
+
+
+ROTATE_CODES = {
+    "cw": cv2.ROTATE_90_CLOCKWISE,
+    "ccw": cv2.ROTATE_90_COUNTERCLOCKWISE,
+    "180": cv2.ROTATE_180,
+}
+
+
+def fix_rotation(img):
+    if ROTATE in ROTATE_CODES:
+        return cv2.rotate(img, ROTATE_CODES[ROTATE])
+    return img
+
+
+# =====================================================================
+# MQTT
+# =====================================================================
+mqtt_connected = False
+client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                     client_id=f"{DEVICE_ID}-script")
+client.will_set(
+    TOPIC_STATUS,
+    json.dumps({"device_id": DEVICE_ID, "status": "offline",
+                "timestamp": now_iso()}),
+    qos=1, retain=True)
+
+
+def on_connect(c, userdata, flags, reason_code, properties):
+    global mqtt_connected
+    mqtt_connected = (reason_code == 0)
+    print("MQTT:", "disambung" if mqtt_connected else f"gagal ({reason_code})")
+    if mqtt_connected:
+        c.publish(TOPIC_STATUS,
+                  json.dumps({"device_id": DEVICE_ID, "status": "online",
+                              "timestamp": now_iso()}),
+                  qos=1, retain=True)
+
+
+def on_disconnect(c, userdata, disconnect_flags, reason_code, properties):
+    global mqtt_connected
+    mqtt_connected = False
+    print("MQTT terputus, akan cuba sambung semula")
+
+
+client.on_connect = on_connect
+client.on_disconnect = on_disconnect
+client.connect_async(MQTT_HOST, MQTT_PORT, 60)
+client.loop_start()
+
+
+def publish_json(topic, payload, qos=0, retain=False):
+    try:
+        text = json.dumps(payload)
+    except (TypeError, ValueError) as e:
+        print("Payload tidak sah, tidak dihantar:", e)
+        return False
+    if not mqtt_connected:
+        return False
+    client.publish(topic, text, qos=qos, retain=retain)
+    return True
+
+
+# =====================================================================
+# TELEGRAM
+# =====================================================================
+def tg_send_photo(path, caption):
+    if not telegram_enabled:
+        return False
+    try:
+        with open(path, "rb") as f:
+            r = requests.post(
+                f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
+                data={"chat_id": CHAT_ID, "caption": caption[:1024]},
+                files={"photo": f}, timeout=20)
+        ok = r.status_code == 200
+        if not ok:
+            print("Telegram ralat:", r.status_code, r.text[:150])
+        return ok
+    except Exception as e:
+        print("Telegram gagal:", e)
+        return False
+
+
+def tg_send_text(text):
+    if not telegram_enabled:
+        return False
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+            data={"chat_id": CHAT_ID, "text": text[:4000]}, timeout=15)
+        return r.status_code == 200
+    except Exception as e:
+        print("Telegram gagal:", e)
+        return False
+
+
+def dispatch_alert(alert_type, severity, message, image_path, caption,
+                   t0, on_done=None):
+    def run():
+        sent = tg_send_photo(image_path, caption)
+        delay = round(time.time() - t0, 2)
+        publish_json(TOPIC_ALERT, {
+            "device_id": DEVICE_ID,
+            "timestamp": now_iso(),
+            "alert_type": alert_type,
+            "severity": severity,
+            "message": message[:200],
+            "telegram_sent": sent,
+        }, qos=1)
+        print(f"Alert {alert_type}: telegram_sent={sent}, delay={delay}s")
+        if on_done:
+            on_done(sent, delay)
+    threading.Thread(target=run, daemon=True).start()
+
+
+# =====================================================================
+# MODEL & CAMERA
+# =====================================================================
+print("Memuatkan model YOLO...")
+model = YOLO(YOLO_MODEL)
+
+cap = open_camera()                                       # [UBAH]
+if not cap.isOpened():
+    print("Camera atau strim tidak dapat dibuka. "
+          "Semak CAMERA_SOURCE (URL/indeks) dan sambungan Wi-Fi.")
+    sys.exit(1)
+
+kernel = np.ones((5, 5), np.uint8)
+last_mqtt = 0.0
+last_intruder = 0.0
+last_harvest = 0.0
+condition_since = None
+fps = 0.0
+prev_t = time.time()
+
+if telegram_enabled:
+    threading.Thread(
+        target=tg_send_text,
+        args=(f"Smart Farm {DEVICE_ID} dimulakan: {now_text()}",),
+        daemon=True).start()
+
+print("Berjalan. Tekan 'q' pada tetingkap camera untuk berhenti.")
+
+try:
+    while True:
+        ok, frame = cap.read()
+        if not ok:                                        # [UBAH] sambung semula
+            print("Strim terputus, cuba sambung semula...")
+            cap.release()
+            time.sleep(2)
+            cap = open_camera()
+            continue
+
+        frame = fix_rotation(frame)                       # [BARU] betulkan putaran
+
+        t_now = time.time()
+        inst = 1.0 / max(t_now - prev_t, 1e-6)
+        fps = inst if fps == 0 else 0.9 * fps + 0.1 * inst
+        prev_t = t_now
+        h_img, w_img = frame.shape[:2]
+        display = frame.copy()
+
+        # ---------------- Intruder (YOLO COCO) ----------------
+        res = model(frame, conf=INTRUDER_CONF, imgsz=YOLO_IMGSZ,
+                    classes=list(COCO_INTRUDERS.keys()), verbose=False)[0]
+        dets = []
+        for b in res.boxes:
+            cid = int(b.cls[0])
+            conf = float(b.conf[0])
+            x1, y1, x2, y2 = [int(v) for v in b.xyxy[0]]
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(w_img, x2), min(h_img, y2)
+            name, cat = COCO_INTRUDERS[cid]
+            dets.append({"type": name, "category": cat, "conf": conf,
+                         "bbox": [x1, y1, x2, y2]})
+            cv2.rectangle(display, (x1, y1), (x2, y2), (0, 0, 255), 3)
+            cv2.putText(display, f"INTRUDER {name} {conf:.2f}", (x1, max(20, y1 - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+
+        # ---------------- Kematangan cili (warna HSV) ----------------
+        hsv = cv2.cvtColor(cv2.GaussianBlur(frame, (7, 7), 0), cv2.COLOR_BGR2HSV)
+        counts = {}
+        for name, color, ranges in CLASSES:
+            mask = np.zeros(hsv.shape[:2], np.uint8)
+            for lo, hi in ranges:
+                mask |= cv2.inRange(hsv, np.array(lo), np.array(hi))
+            for d in dets:                               # abaikan kawasan orang
+                if d["type"] == "person":
+                    x1, y1, x2, y2 = d["bbox"]
+                    mask[y1:y2, x1:x2] = 0
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
+                                           cv2.CHAIN_APPROX_SIMPLE)
+            n = 0
+            for c in contours:
+                if cv2.contourArea(c) < MIN_AREA:
+                    continue
+                x, y, w, h = cv2.boundingRect(c)
+                cv2.rectangle(display, (x, y), (x + w, y + h), color, 2)
+                cv2.putText(display, name, (x, max(15, y - 6)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+                n += 1
+            counts[name] = n
+
+        total = sum(counts.values())
+        ripe_pct = round(counts["ripe"] / total * 100, 1) if total else 0.0
+        ripe_pct = min(100.0, max(0.0, ripe_pct))
+
+        # ---------------- Paparan skrin ----------------
+        y = 25
+        for name, n in counts.items():
+            cv2.putText(display, f"{name}: {n}", (10, y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+            y += 25
+        cv2.putText(display, f"Ripe {ripe_pct:.0f}%  Total {total}  FPS {fps:.1f}",
+                    (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
+        status_text = ("MQTT OK" if mqtt_connected else "MQTT OFF") + \
+                      (" | TG OK" if telegram_enabled else " | TG OFF")
+        cv2.putText(display, status_text, (10, h_img - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+
+        # ---------------- Data berkala: MQTT + CSV ----------------
+        if t_now - last_mqtt >= MQTT_INTERVAL:
+            stamp_iso = now_iso()
+            payload = {
+                "device_id": DEVICE_ID, "timestamp": stamp_iso,
+                "counts": counts, "total": total,
+                "ripe_pct": ripe_pct, "fps": round(fps, 1),
+            }
+            publish_json(TOPIC_MATURITY, payload, qos=0)
+            append_csv(
+                os.path.join(LOG_DIR, "maturity_log.csv"),
+                ["timestamp", "unripe", "turning", "ripe", "overripe",
+                 "total", "ripe_pct", "fps"],
+                [stamp_iso, counts["unripe"], counts["turning"],
+                 counts["ripe"], counts["overripe"], total, ripe_pct,
+                 round(fps, 1)])
+            last_mqtt = t_now
+
+        # ---------------- Event: intruder ----------------
+        if dets and t_now - last_intruder >= INTRUDER_COOLDOWN:
+            best = sorted(dets, key=lambda d: (d["type"] != "person",
+                                               -d["conf"]))[0]
+            event_id = "INT-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+            img_name = f"intruder_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"
+            img_path = os.path.join(EVIDENCE_DIR, img_name)
+            cv2.imwrite(img_path, display)
+            stamp_iso = now_iso()
+
+            publish_json(TOPIC_INTRUDER, {
+                "device_id": DEVICE_ID, "event_id": event_id,
+                "timestamp": stamp_iso, "type": best["type"],
+                "category": best["category"],
+                "confidence": round(best["conf"], 2),
+                "count": len(dets), "bbox": best["bbox"],
+                "image": img_name,
+            }, qos=1)
+
+            caption = (f"INTRUDER DETECTED\n"
+                       f"Type: {best['type']} ({best['category']})\n"
+                       f"Confidence: {best['conf']:.2f}\n"
+                       f"Count: {len(dets)}\n"
+                       f"Time: {now_text()}\nCamera: {DEVICE_ID}")
+            severity = "critical" if best["type"] == "person" else "warning"
+
+            def log_intruder(sent, delay, _e=event_id, _t=stamp_iso,
+                             _b=best, _i=img_name):
+                append_csv(
+                    os.path.join(LOG_DIR, "intruder_log.csv"),
+                    ["event_id", "timestamp", "type", "confidence",
+                     "image", "telegram_sent", "delay_s"],
+                    [_e, _t, _b["type"], round(_b["conf"], 2), _i, sent, delay])
+
+            dispatch_alert("intruder", severity,
+                           f"Intruder: {best['type']} ({best['conf']:.2f})",
+                           img_path, caption, time.time(), log_intruder)
+            last_intruder = t_now
+
+        # ---------------- Event: cili sedia dituai ----------------
+        condition = total >= MIN_PLANTS and ripe_pct >= RIPE_PCT_THRESHOLD
+        if condition:
+            if condition_since is None:
+                condition_since = t_now
+            held = (t_now - condition_since) >= HOLD_SECONDS
+            if held and t_now - last_harvest >= HARVEST_COOLDOWN:
+                img_name = f"harvest_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"
+                img_path = os.path.join(EVIDENCE_DIR, img_name)
+                cv2.imwrite(img_path, display)
+                caption = (f"HARVEST READY\n"
+                           f"Ripe: {counts['ripe']} / {total} ({ripe_pct:.0f}%)\n"
+                           f"Unripe {counts['unripe']} | Turning {counts['turning']} "
+                           f"| Overripe {counts['overripe']}\n"
+                           f"Time: {now_text()}\nCamera: {DEVICE_ID}")
+                msg = f"Chili ready to harvest: {counts['ripe']}/{total} ripe ({ripe_pct:.0f}%)"
+                dispatch_alert("harvest_ready", "info", msg,
+                               img_path, caption, time.time())
+                last_harvest = t_now
+        else:
+            condition_since = None
+
+        cv2.imshow("Smart Farm Camera", display)
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            break
+
+finally:
+    cap.release()
+    cv2.destroyAllWindows()
+    try:
+        if mqtt_connected:
+            info = client.publish(
+                TOPIC_STATUS,
+                json.dumps({"device_id": DEVICE_ID, "status": "offline",
+                            "timestamp": now_iso()}),
+                qos=1, retain=True)
+            info.wait_for_publish(timeout=2)
+    except Exception:
+        pass
+    client.loop_stop()
+    client.disconnect()
+    print("Dihentikan.")
