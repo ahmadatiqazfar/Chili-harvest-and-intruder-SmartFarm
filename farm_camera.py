@@ -16,7 +16,7 @@ from ultralytics import YOLO
 # TETAPAN (CONFIG)
 # =====================================================================
 DEVICE_ID = "cam01"
-CAMERA_INDEX = 0
+CAMERA_SOURCE = "http://192.168.1.30:4747/video"
 
 # Lebih selamat: set sebagai environment variable. Atau tulis terus di sini.
 TOKEN = os.getenv("TELEGRAM_TOKEN", "ISI_TOKEN_ANDA")
@@ -239,7 +239,15 @@ def dispatch_alert(alert_type, severity, message, image_path, caption,
 # =====================================================================
 print("Memuatkan model YOLO...")
 model = YOLO(YOLO_MODEL)
-cap = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
+def open_camera():
+    if isinstance(CAMERA_SOURCE, int):
+        c = cv2.VideoCapture(CAMERA_SOURCE, cv2.CAP_DSHOW)
+    else:
+        c = cv2.VideoCapture(CAMERA_SOURCE)
+    c.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    return c
+
+cap = open_camera()
 if not cap.isOpened():
     print("Camera tidak dapat dibuka. Cuba tukar CAMERA_INDEX.")
     sys.exit(1)
@@ -264,8 +272,11 @@ try:
     while True:
         ok, frame = cap.read()
         if not ok:
-            print("Camera gagal membaca frame")
-            break
+            print("Strim terputus, cuba sambung semula...")
+            cap.release()
+            time.sleep(2)
+            cap = open_camera()
+            continue
 
         t_now = time.time()
         inst = 1.0 / max(t_now - prev_t, 1e-6)
