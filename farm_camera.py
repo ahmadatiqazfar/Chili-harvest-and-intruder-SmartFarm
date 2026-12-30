@@ -260,7 +260,193 @@ def dispatch_alert(alert_type, severity, message, image_path, caption,
         if on_done:
             on_done(sent, delay)
     threading.Thread(target=run, daemon=True).start()
+# =====================================================================
+# [NEW] TELEGRAM COMMANDS (reply on request)
+# =====================================================================
+state_lock = threading.Lock()
+stop_event = threading.Event()
+latest = {
+    "display": None, "counts": None, "total": 0, "ripe_pct": 0.0,
+    "fps": 0.0, "stamp": None, "ts": 0.0,
+    "last_intruder": None, "last_harvest": None,
+}
 
+
+def update_state(**kw):
+    with state_lock:
+        latest.update(kw)
+
+
+def get_state():
+    with state_lock:
+        return dict(latest)
+
+
+def tg_send_image(img, caption):
+    """Send an in-memory image (numpy array) to the authorised chat."""
+    if not telegram_enabled or img is None:
+        return False
+    try:
+        ok, buf = cv2.imencode(".jpg", img)
+        if not ok:
+            return False
+        r = requests.post(
+            f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
+            data={"chat_id": CHAT_ID, "caption": caption[:1024]},
+            files={"photo": ("snapshot.jpg", buf.tobytes(), "image/jpeg")},
+            timeout=20)
+        if r.status_code != 200:
+            print("Telegram error:", r.status_code, r.text[:150])
+        return r.status_code == 200
+    except Exception as e:
+        print("Telegram failed:", e)
+        return False
+
+
+def freshness_note(s):
+    if s["display"] is None:
+        return None
+    age = time.time() - s["ts"]
+    if age > 10:
+        return f"WARNING: last frame is {age:.0f}s old (camera stream may be down)"
+    return None
+
+
+def cmd_chili():
+    s = get_state()
+    if s["display"] is None or s["counts"] is None:
+        tg_send_text("Camera not ready yet. Try again in a few seconds.")
+        return
+    c = s["counts"]
+    lines = [
+        "CHILI STATUS",
+        f"Ripe: {c['ripe']} / {s['total']} ({s['ripe_pct']:.0f}%)",
+        f"Unripe {c['unripe']} | Turning {c['turning']} | Overripe {c['overripe']}",
+        f"Time: {s['stamp']}",
+        f"Camera: {DEVICE_ID}",
+    ]
+    if s["total"] == 0:
+        lines.insert(1, "No chilies detected in view.")
+    elif s["ripe_pct"] >= RIPE_PCT_THRESHOLD:
+        lines.insert(1, "Harvest threshold reached.")
+    note = freshness_note(s)
+    if note:
+        lines.append(note)
+    tg_send_image(s["display"], "\n".join(lines))
+
+
+def cmd_snapshot():
+    s = get_state()
+    if s["display"] is None:
+        tg_send_text("Camera not ready yet. Try again in a few seconds.")
+        return
+    caption = f"Live snapshot\nTime: {s['stamp']}\nCamera: {DEVICE_ID}"
+    note = freshness_note(s)
+    if note:
+        caption += "\n" + note
+    tg_send_image(s["display"], caption)
+
+
+def cmd_status():
+    s = get_state()
+    age = (time.time() - s["ts"]) if s["ts"] else None
+    text = (
+        f"STATUS ({DEVICE_ID})\n"
+        f"Camera: {'online' if age is not None and age < 10 else 'NO RECENT FRAME'}\n"
+        f"FPS: {s['fps']}\n"
+        f"MQTT: {'connected' if mqtt_connected else 'disconnected'}\n"
+        f"Chilies in view: {s['total']} (ripe {s['ripe_pct']:.0f}%)\n"
+        f"Last intruder: {s['last_intruder'] or 'none'}\n"
+        f"Last harvest alert: {s['last_harvest'] or 'none'}\n"
+        f"Time: {now_text()}"
+    )
+    tg_send_text(text)
+
+
+def cmd_help():
+    tg_send_text(
+        "Commands:\n"
+        "/chili - chilli data + live photo\n"
+        "/snapshot - live photo\n"
+        "/status - system status\n"
+        "/help - this message")
+
+
+COMMANDS = {
+    "/chili": cmd_chili, "/chilli": cmd_chili,
+    "chili": cmd_chili, "chilli": cmd_chili,
+    "/snapshot": cmd_snapshot, "snapshot": cmd_snapshot, "photo": cmd_snapshot,
+    "/status": cmd_status, "status": cmd_status,
+    "/help": cmd_help, "/start": cmd_help, "help": cmd_help,
+}
+
+
+def telegram_listener():
+    """Long-polls Telegram for messages and answers commands."""
+    base = f"https://api.telegram.org/bot{TOKEN}"
+    offset = None
+
+    # Ignore messages sent while the script was off
+    try:
+        r = requests.get(f"{base}/getUpdates",
+                         params={"offset": -1, "timeout": 0}, timeout=10)
+        res = r.json().get("result", [])
+        if res:
+            offset = res[-1]["update_id"] + 1
+    except Exception as e:
+        print("Telegram listener init:", e)
+
+    # Show the commands in Telegram's menu (optional, ignore failure)
+    try:
+        requests.post(f"{base}/setMyCommands", json={"commands": [
+            {"command": "chili", "description": "Chilli data + live photo"},
+            {"command": "snapshot", "description": "Live photo"},
+            {"command": "status", "description": "System status"},
+            {"command": "help", "description": "List commands"},
+        ]}, timeout=10)
+    except Exception:
+        pass
+
+    print("Telegram command listener running")
+    while not stop_event.is_set():
+        try:
+            r = requests.get(
+                f"{base}/getUpdates",
+                params={"offset": offset, "timeout": 25,
+                        "allowed_updates": json.dumps(["message"])},
+                timeout=35)
+            if r.status_code == 409:
+                print("Telegram: another program is polling this bot "
+                      "(close other scripts/webhooks). Retrying...")
+                time.sleep(5)
+                continue
+            if r.status_code != 200:
+                time.sleep(3)
+                continue
+            for u in r.json().get("result", []):
+                offset = u["update_id"] + 1
+                msg = u.get("message")
+                if not msg:
+                    continue
+                if str(msg["chat"]["id"]) != str(CHAT_ID):
+                    print("Ignored message from unauthorised chat:",
+                          msg["chat"]["id"])
+                    continue
+                text = (msg.get("text") or "").strip().lower()
+                if not text:
+                    continue
+                word = text.split()[0].split("@")[0]
+                handler = COMMANDS.get(word)
+                print("Telegram request:", word)
+                if handler:
+                    handler()
+                else:
+                    tg_send_text("Unknown command. Send /help")
+        except requests.exceptions.RequestException:
+            time.sleep(3)           # network hiccup, retry
+        except Exception as e:
+            print("Telegram listener error:", e)
+            time.sleep(3)
 
 # =====================================================================
 # MODEL & CAMERA
@@ -287,7 +473,8 @@ if telegram_enabled:
         target=tg_send_text,
         args=(f"Smart Farm {DEVICE_ID} dimulakan: {now_text()}",),
         daemon=True).start()
-
+if telegram_enabled:
+    threading.Thread(target=telegram_listener, daemon=True).start()
 print("Berjalan. Tekan 'q' pada tetingkap camera untuk berhenti.")
 
 try:
@@ -367,6 +554,10 @@ try:
         status_text = ("MQTT OK" if mqtt_connected else "MQTT OFF") + \
                       (" | TG OK" if telegram_enabled else " | TG OFF")
         cv2.putText(display, status_text, (10, h_img - 10),
+                update_state(display=display, counts=dict(counts), total=total,
+                     ripe_pct=ripe_pct, fps=round(fps, 1),
+                     stamp=now_text(), ts=t_now)
+                    
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
 
         # ---------------- Data berkala: MQTT + CSV ----------------
@@ -425,6 +616,8 @@ try:
                            f"Intruder: {best['type']} ({best['conf']:.2f})",
                            img_path, caption, time.time(), log_intruder)
             last_intruder = t_now
+                        update_state(last_intruder=
+                         f"{best['type']} ({best['conf']:.2f}) at {now_text()}")
 
         # ---------------- Event: cili sedia dituai ----------------
         condition = total >= MIN_PLANTS and ripe_pct >= RIPE_PCT_THRESHOLD
@@ -445,6 +638,7 @@ try:
                 dispatch_alert("harvest_ready", "info", msg,
                                img_path, caption, time.time())
                 last_harvest = t_now
+                                update_state(last_harvest=now_text())
         else:
             condition_since = None
 
@@ -453,6 +647,7 @@ try:
             break
 
 finally:
+    stop_event.set()
     cap.release()
     cv2.destroyAllWindows()
     try:
@@ -468,3 +663,4 @@ finally:
     client.loop_stop()
     client.disconnect()
     print("Dihentikan.")
+       
